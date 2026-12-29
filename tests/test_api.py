@@ -26,7 +26,7 @@ def test_rest_and_websocket_endpoints() -> None:
 
         comp = client.post("/api/compare", json={"scenario_key": "vbar_approach"})
         assert comp.status_code == 200
-        assert len(comp.json()["comparisons"]) == 3
+        assert len(comp.json()["comparisons"]) == 4
 
         mc = client.post(
             "/api/monte-carlo",
@@ -59,6 +59,7 @@ def test_rest_and_websocket_endpoints() -> None:
 def test_api_error_handling_and_extreme_bounds() -> None:
     with TestClient(app) as client:
         assert client.post("/api/simulate", json={"controller_type": "invalid"}).status_code == 400
+        assert client.post("/api/simulate", json={"estimator_type": "invalid"}).status_code == 400
         assert client.post("/api/simulate", json={"dynamics_model": "invalid"}).status_code == 400
         assert client.post("/api/simulate", json={"duration_s": 5}).status_code == 422
         assert client.post("/api/monte-carlo", json={"trials": 2}).status_code == 422

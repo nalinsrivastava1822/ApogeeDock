@@ -16,11 +16,14 @@
   const scenarioSelect = document.getElementById("scenario-select");
   const orbitSelect = document.getElementById("orbit-select");
   const controllerSelect = document.getElementById("controller-select");
+  const estimatorSelect = document.getElementById("estimator-select");
   const modelSelect = document.getElementById("model-select");
   const noiseSlider = document.getElementById("noise-slider");
   const accelSlider = document.getElementById("accel-slider");
   const distSlider = document.getElementById("dist-slider");
   const ekfToggle = document.getElementById("ekf-toggle");
+  const j2Toggle = document.getElementById("j2-toggle");
+  const glitchToggle = document.getElementById("glitch-toggle");
   const noiseVal = document.getElementById("noise-val");
   const accelVal = document.getElementById("accel-val");
   const distVal = document.getElementById("dist-val");
@@ -36,8 +39,8 @@
   const kpiVel = document.getElementById("kpi-vel");
   const kpiDv = document.getElementById("kpi-dv");
   const kpiEkf = document.getElementById("kpi-ekf");
+  const kpiFdir = document.getElementById("kpi-fdir");
   const kpiCorr = document.getElementById("kpi-corr");
-  const kpiSat = document.getElementById("kpi-sat");
 
   const canvas = document.getElementById("orbit-canvas");
   const ctx = canvas.getContext("2d");
@@ -48,6 +51,8 @@
   const rangeChartHost = document.getElementById("range-chart-host");
   const ekfChartHost = document.getElementById("ekf-chart-host");
   const dvChartHost = document.getElementById("dv-chart-host");
+  const phaseChartHost = document.getElementById("phase-chart-host");
+  const nisChartHost = document.getElementById("nis-chart-host");
   const compareTbody = document.getElementById("compare-tbody");
   const compareChartHost = document.getElementById("compare-chart-host");
   const mcKpisEl = document.getElementById("mc-kpis");
@@ -129,7 +134,10 @@
       scenario_key: scenarioSelect.value || "vbar_approach",
       orbit_key: orbitSelect.value || "iss_leo",
       controller_type: controllerSelect.value,
+      estimator_type: estimatorSelect.value,
       dynamics_model: modelSelect.value,
+      enable_j2_drag: j2Toggle.checked,
+      inject_glitches: glitchToggle.checked,
       range_sigma_m: Number(noiseSlider.value),
       max_accel: Number(accelSlider.value),
       disturbance_accel: Number(distSlider.value),
@@ -153,10 +161,10 @@
     if (!s) return;
     kpiPos.textContent = `${s.final_pos_error_m.toFixed(3)} m`;
     kpiVel.textContent = `${s.final_vel_error_ms.toFixed(4)} m/s`;
-    kpiDv.textContent = `${s.total_delta_v_ms.toFixed(3)} m/s`;
-    kpiEkf.textContent = `${s.noise_reduction_pct.toFixed(1)}%`;
+    kpiDv.textContent = `${s.total_delta_v_ms.toFixed(2)} m/s (${s.propellant_used_kg.toFixed(1)} kg)`;
+    kpiEkf.textContent = `${s.noise_reduction_pct.toFixed(1)}% (${s.estimator_type})`;
+    kpiFdir.textContent = `${s.nis_rejected_count} spikes`;
     kpiCorr.textContent = `${s.corridor_violation_steps} steps`;
-    kpiSat.textContent = `${s.saturation_pct.toFixed(1)}%`;
     setStatus(s.docked ? "DOCKED" : "OFF-NOMINAL", s.docked ? "ok" : "warn");
   }
 
@@ -391,6 +399,19 @@
       [{ color: "#a78bfa", points: pts.map((p) => [p.t, p.delta_v]) }],
       (v) => `${v.toFixed(2)}`
     );
+    renderSvgLineChart(
+      phaseChartHost,
+      [{ color: "#fb923c", points: pts.map((p) => [p.range_m, p.range_rate_ms]) }],
+      (v) => `${v.toFixed(2)}`
+    );
+    renderSvgLineChart(
+      nisChartHost,
+      [
+        { color: "#38bdf8", points: pts.map((p) => [p.t, Math.min(p.nis, 60)]) },
+        { color: "#fb7185", dash: "4 3", points: [[pts[0].t, 25], [pts[pts.length - 1].t, 25]] },
+      ],
+      (v) => `${v.toFixed(0)}`
+    );
   }
 
   function setPlayback(idx) {
@@ -501,7 +522,7 @@
 
   compareBtn.addEventListener("click", async () => {
     compareBtn.disabled = true;
-    setFeedback("Benchmarking LQR vs PID vs CW Two-Impulse…");
+    setFeedback("Benchmarking MPC vs LQR vs PID vs CW Two-Impulse…");
     try {
       const data = await apiPost("/api/compare", getPayload());
       compareTbody.replaceChildren();
@@ -514,6 +535,8 @@
           c.final_vel_error_ms.toFixed(4),
           c.total_delta_v_ms.toFixed(3),
           `${c.noise_reduction_pct.toFixed(1)}%`,
+          c.propellant_used_kg.toFixed(2),
+          String(c.corridor_violation_steps),
           `${c.saturation_pct.toFixed(1)}%`,
         ];
         cells.forEach((txt, i) => {
@@ -529,6 +552,7 @@
       renderSvgLineChart(
         compareChartHost,
         [
+          { color: "#a78bfa", points: traj.mpc.map((p) => [p.t, p.range_m]) },
           { color: "#2dd4bf", points: traj.lqr.map((p) => [p.t, p.range_m]) },
           { color: "#f59e0b", dash: "5 3", points: traj.pid.map((p) => [p.t, p.range_m]) },
           { color: "#38bdf8", dash: "2 2", points: traj.two_impulse.map((p) => [p.t, p.range_m]) },
@@ -536,7 +560,7 @@
         (v) => `${v.toFixed(0)}m`
       );
       selectTab(document.getElementById("tab-compare"));
-      setFeedback("Controller comparison complete (Teal=LQR, Amber=PID, Blue=CW Two-Impulse).", "ok");
+      setFeedback("4-way comparison complete (Purple=MPC, Teal=LQR, Amber=PID, Blue=CW Two-Impulse).", "ok");
     } catch (err) {
       setFeedback(err.message, "error");
     } finally {

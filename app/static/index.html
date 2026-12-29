@@ -14,7 +14,7 @@
       <span class="brand-mark" aria-hidden="true">AD</span>
       <div>
         <h1>ApogeeDock</h1>
-        <p class="subtitle">Clohessy-Wiltshire Relative Dynamics &middot; EKF Sensor Fusion &middot; LQR / PID &middot; Monte Carlo</p>
+        <p class="subtitle">CW &amp; Nonlinear J2/Drag Dynamics &middot; UKF / EKF &amp; NIS FDIR &middot; MPC / LQR / PID &middot; Monte Carlo</p>
       </div>
     </div>
     <div class="header-actions">
@@ -33,20 +33,20 @@
       <strong id="kpi-vel">—</strong>
     </div>
     <div class="kpi">
-      <span class="kpi-label">Total &Delta;v Budget</span>
+      <span class="kpi-label">Total &Delta;v / Fuel</span>
       <strong id="kpi-dv">—</strong>
     </div>
     <div class="kpi">
-      <span class="kpi-label">EKF Noise Reduction</span>
+      <span class="kpi-label">Filter Noise Cut</span>
       <strong id="kpi-ekf">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">FDIR Outliers Rej.</span>
+      <strong id="kpi-fdir">—</strong>
     </div>
     <div class="kpi">
       <span class="kpi-label">Corridor Violations</span>
       <strong id="kpi-corr">—</strong>
-    </div>
-    <div class="kpi">
-      <span class="kpi-label">Thruster Saturation</span>
-      <strong id="kpi-sat">—</strong>
     </div>
   </section>
 
@@ -68,9 +68,18 @@
         <div class="field">
           <label for="controller-select">Guidance &amp; Control Law</label>
           <select id="controller-select" name="controller_type">
+            <option value="mpc">MPC — Constrained QP (FISTA)</option>
             <option value="lqr">LQR — Optimal Discrete Riccati (DARE)</option>
             <option value="pid">PID — Baseline 3-Axis w/ Anti-Windup</option>
             <option value="two_impulse">CW Two-Impulse — Analytical Lambert Targeting</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="estimator-select">Navigation Filter</label>
+          <select id="estimator-select" name="estimator_type">
+            <option value="ukf">UKF — Unscented Sigma-Points</option>
+            <option value="ekf">EKF — Extended Kalman (Jacobian)</option>
           </select>
         </div>
 
@@ -108,14 +117,24 @@
 
         <div class="checkbox-row">
           <input type="checkbox" id="ekf-toggle" name="use_ekf" checked>
-          <label for="ekf-toggle">Enable Extended Kalman Filter (EKF)</label>
+          <label for="ekf-toggle">Enable State Estimator (UKF / EKF)</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="j2-toggle" name="enable_j2_drag" checked>
+          <label for="j2-toggle">Enable J2 Oblateness + Atmospheric Drag</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="glitch-toggle" name="inject_glitches">
+          <label for="glitch-toggle">Inject Lidar Glitches (Test NIS FDIR Gate)</label>
         </div>
 
         <div id="sim-feedback" class="form-feedback" role="status" aria-live="polite"></div>
 
         <div class="btn-stack">
           <button id="run-live-btn" type="submit" class="btn btn-primary btn-block">Run Live Simulation (WS)</button>
-          <button id="compare-btn" type="button" class="btn btn-secondary btn-block">Compare LQR vs PID vs CW</button>
+          <button id="compare-btn" type="button" class="btn btn-secondary btn-block">Compare MPC vs LQR vs PID vs CW</button>
           <button id="mc-btn" type="button" class="btn btn-secondary btn-block">Run Monte Carlo (80 Trials)</button>
         </div>
       </form>
@@ -126,7 +145,7 @@
       <div class="tabs">
         <div class="tablist" focusgroup="tablist nomemory" aria-label="Mission views">
           <button type="button" id="tab-trajectory" role="tab" aria-selected="true" focusgroupstart>LVLH Trajectory</button>
-          <button type="button" id="tab-telemetry" role="tab" aria-selected="false">Telemetry &amp; EKF</button>
+          <button type="button" id="tab-telemetry" role="tab" aria-selected="false">Telemetry &amp; FDIR</button>
           <button type="button" id="tab-compare" role="tab" aria-selected="false">Controller Comparison</button>
           <button type="button" id="tab-montecarlo" role="tab" aria-selected="false">Monte Carlo Dispersion</button>
         </div>
@@ -136,7 +155,7 @@
           <div role="tabpanel" aria-labelledby="tab-trajectory" tabindex="0">
             <div class="tab-panel-inner">
               <div class="canvas-toolbar">
-                <span class="hint">Legend: <strong>Solid</strong> True Path &middot; <strong>Dashed</strong> EKF Estimate &middot; <strong>Dots</strong> Raw Lidar &middot; <strong>Cone</strong> &plusmn;15&deg; Approach Corridor</span>
+                <span class="hint">Legend: <strong>Solid</strong> True Path &middot; <strong>Dashed</strong> Filter Estimate &middot; <strong>Dots</strong> Raw Lidar &middot; <strong>Cone</strong> &plusmn;15&deg; Approach Corridor</span>
                 <span id="playback-readout" class="mono-val">t = 0.0 s</span>
               </div>
               <div class="canvas-wrap">
@@ -159,12 +178,20 @@
                   <div id="range-chart-host" class="svg-host"></div>
                 </figure>
                 <figure class="chart-card">
-                  <figcaption>EKF Position Error (m) vs 3&sigma; Bound</figcaption>
+                  <figcaption>Filter Position Error (m) vs 3&sigma; Bound</figcaption>
                   <div id="ekf-chart-host" class="svg-host"></div>
                 </figure>
                 <figure class="chart-card">
                   <figcaption>Cumulative Fuel Used (&Delta;v, m/s)</figcaption>
                   <div id="dv-chart-host" class="svg-host"></div>
+                </figure>
+                <figure class="chart-card">
+                  <figcaption>Phase-Plane (Range vs Range-Rate m/s)</figcaption>
+                  <div id="phase-chart-host" class="svg-host"></div>
+                </figure>
+                <figure class="chart-card">
+                  <figcaption>FDIR Innovation Statistic (NIS vs &chi;&sup2;=25 Gate)</figcaption>
+                  <div id="nis-chart-host" class="svg-host"></div>
                 </figure>
               </div>
             </div>
@@ -182,17 +209,19 @@
                       <th class="num">Pos Err (m)</th>
                       <th class="num">Vel Err (m/s)</th>
                       <th class="num">Total &Delta;v (m/s)</th>
-                      <th class="num">EKF Red. %</th>
+                      <th class="num">Filter Red. %</th>
+                      <th class="num">Prop. (kg)</th>
+                      <th class="num">Corr. Viol.</th>
                       <th class="num">Sat. %</th>
                     </tr>
                   </thead>
                   <tbody id="compare-tbody">
-                    <tr><td colspan="7" class="empty-cell">Click "Compare LQR vs PID vs CW" to benchmark all three guidance laws.</td></tr>
+                    <tr><td colspan="9" class="empty-cell">Click "Compare MPC vs LQR vs PID vs CW" to benchmark all four guidance laws.</td></tr>
                   </tbody>
                 </table>
               </div>
               <figure class="chart-card mt-1">
-                <figcaption>Range Convergence Comparison (LQR vs PID vs CW Two-Impulse)</figcaption>
+                <figcaption>Range Convergence Comparison (MPC vs LQR vs PID vs CW Two-Impulse)</figcaption>
                 <div id="compare-chart-host" class="svg-host"></div>
               </figure>
             </div>

@@ -182,3 +182,107 @@ class TwoImpulseCWController:
 
         # Ballistic coast (pure orbital mechanics!)
         return np.zeros(3, dtype=float)
+
+
+class MPCController:
+    """
+    Constrained Receding-Horizon Model Predictive Controller (MPC).
+    Formulates a condensed finite-horizon QP with LQR terminal cost P (Lyapunov stability)
+    and solves exact thruster box constraints (-u_max <= u <= u_max) using warm-started
+    Nesterov Accelerated Projected Gradient Descent (FISTA).
+    """
+
+    name = "MPC (Constrained QP)"
+
+    def __init__(
+        self,
+        n: float,
+        dt: float,
+        max_accel: float = 0.05,
+        horizon: int = 15,
+        dt_mpc: float = 4.0,
+        q_pos: float = 0.004,
+        q_vel: float = 5.0,
+        r_effort: float = 3500.0,
+        dock_axis: str = "vbar",
+        fista_iters: int = 50,
+    ) -> None:
+        self.N = horizon
+        self.max_accel = max_accel
+        self.fista_iters = fista_iters
+
+        A_c, B_c = cw_continuous_matrices(n)
+        A_m, B_m = discretize_zoh(A_c, B_c, dt_mpc)
+
+        if dock_axis == "rbar":
+            pos_w = [q_pos, q_pos * 10.0, q_pos * 10.0]
+        else:
+            pos_w = [q_pos * 10.0, q_pos, q_pos * 10.0]
+        Q_m = np.diag(pos_w + [q_vel, q_vel, q_vel])
+        R_m = np.diag([r_effort, r_effort, r_effort])
+
+        # Terminal cost from DARE guarantees recursive stability
+        _, P_term = solve_dare(A_m, B_m, Q_m, R_m)
+
+        # Build condensed prediction matrices X = S_x x0 + S_u U
+        nx, nu = 6, 3
+        S_x = np.zeros((nx * self.N, nx), dtype=float)
+        S_u = np.zeros((nx * self.N, nu * self.N), dtype=float)
+
+        A_pow = np.eye(nx, dtype=float)
+        for i in range(self.N):
+            A_pow = A_m @ A_pow
+            S_x[i * nx : (i + 1) * nx, :] = A_pow
+            for j in range(i + 1):
+                A_diff = np.linalg.matrix_power(A_m, i - j)
+                S_u[i * nx : (i + 1) * nx, j * nu : (j + 1) * nu] = A_diff @ B_m
+
+        Q_bar = np.zeros((nx * self.N, nx * self.N), dtype=float)
+        R_bar = np.zeros((nu * self.N, nu * self.N), dtype=float)
+        for i in range(self.N):
+            Q_i = P_term if i == self.N - 1 else Q_m
+            Q_bar[i * nx : (i + 1) * nx, i * nx : (i + 1) * nx] = Q_i
+            R_bar[i * nu : (i + 1) * nu, i * nu : (i + 1) * nu] = R_m
+
+        self.H = S_u.T @ Q_bar @ S_u + R_bar
+        self.H = 0.5 * (self.H + self.H.T)
+        self.M = S_u.T @ Q_bar @ S_x
+        L = float(np.linalg.eigvalsh(self.H)[-1])
+        self._step = 1.0 / max(L, 1e-9)
+        self._prev_u = np.zeros(nu * self.N, dtype=float)
+
+    def reset(self) -> None:
+        self._prev_u = np.zeros(3 * self.N, dtype=float)
+
+    def compute(
+        self,
+        est_state: np.ndarray,
+        t: float,
+        dt: float,
+        ref_state: np.ndarray | None = None,
+    ) -> np.ndarray:
+        target = ref_state if ref_state is not None else np.zeros(6, dtype=float)
+        err = est_state - target
+        g = self.M @ err
+
+        # Warm-start by shifting previous optimal plan forward
+        u = np.zeros_like(self._prev_u)
+        u[:-3] = self._prev_u[3:]
+        y = u.copy()
+        t_k = 1.0
+        bound = self.max_accel
+        alpha = self._step
+
+        for _ in range(self.fista_iters):
+            grad = self.H @ y + g
+            u_next = np.clip(y - alpha * grad, -bound, bound)
+            t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t_k * t_k))
+            y = u_next + ((t_k - 1.0) / t_next) * (u_next - u)
+            if float(np.max(np.abs(u_next - u))) < 1e-6:
+                u = u_next
+                break
+            u = u_next
+            t_k = t_next
+
+        self._prev_u = u
+        return u[:3].copy()

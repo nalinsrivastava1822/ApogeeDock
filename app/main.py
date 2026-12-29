@@ -23,6 +23,10 @@ class SimRequest(BaseModel):
     orbit_key: str = "iss_leo"
     controller_type: str = "lqr"
     dynamics_model: str = "nonlinear"
+    estimator_type: str = "ekf"
+    enable_j2_drag: bool = False
+    inject_glitches: bool = False
+    nis_gate: float = Field(default=25.0, ge=0.0, le=1000.0)
     duration_s: float | None = Field(default=None, ge=30.0, le=3600.0)
     dt_s: float | None = Field(default=None, ge=0.2, le=10.0)
     max_accel: float | None = Field(default=None, ge=0.005, le=2.0)
@@ -48,21 +52,30 @@ class MonteCarloRequest(SimRequest):
 
 
 def _to_sim_config(req: SimRequest) -> SimulationConfig:
-    if req.controller_type not in {"lqr", "pid", "two_impulse"}:
+    if req.controller_type not in {"lqr", "mpc", "pid", "two_impulse"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="controller_type must be 'lqr', 'pid', or 'two_impulse'.",
+            detail="controller_type must be 'lqr', 'mpc', 'pid', or 'two_impulse'.",
         )
     if req.dynamics_model not in {"cw", "nonlinear"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="dynamics_model must be 'cw' or 'nonlinear'.",
         )
+    if req.estimator_type not in {"ekf", "ukf"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="estimator_type must be 'ekf' or 'ukf'.",
+        )
     return SimulationConfig(
         scenario_key=req.scenario_key,
         orbit_key=req.orbit_key,
         controller_type=req.controller_type,
         dynamics_model=req.dynamics_model,
+        estimator_type=req.estimator_type,
+        enable_j2_drag=req.enable_j2_drag,
+        inject_glitches=req.inject_glitches,
+        nis_gate=req.nis_gate,
         duration_s=req.duration_s,
         dt_s=req.dt_s,
         max_accel=req.max_accel,

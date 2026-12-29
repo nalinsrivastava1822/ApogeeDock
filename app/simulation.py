@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from app.config import ORBIT_PRESETS, SCENARIO_PRESETS
-from app.controllers import LQRController, PIDController, TwoImpulseCWController
-from app.dynamics import rk4_step
-from app.estimators import RelativeNavEKF, measurement_model, measurement_to_cartesian
+from app.controllers import LQRController, MPCController, PIDController, TwoImpulseCWController
+from app.dynamics import G0_STANDARD, rk4_step
+from app.estimators import RelativeNavEKF, RelativeNavUKF, measurement_model, measurement_to_cartesian
 from app.safety import clamp_thrust, evaluate_safety
 
 
@@ -17,8 +17,12 @@ from app.safety import clamp_thrust, evaluate_safety
 class SimulationConfig:
     scenario_key: str = "vbar_approach"
     orbit_key: str = "iss_leo"
-    controller_type: str = "lqr"  # lqr | pid | two_impulse
+    controller_type: str = "lqr"  # lqr | mpc | pid | two_impulse
     dynamics_model: str = "nonlinear"  # cw | nonlinear
+    estimator_type: str = "ekf"  # ekf | ukf
+    enable_j2_drag: bool = False
+    inject_glitches: bool = False
+    nis_gate: float = 25.0
     initial_state: list[float] | None = None
     duration_s: float | None = None
     dt_s: float | None = None
@@ -26,14 +30,17 @@ class SimulationConfig:
     range_sigma_m: float = 0.6
     angle_sigma_deg: float = 0.25
     vel_sigma_ms: float = 0.025
-    disturbance_accel: float = 0.0  # e.g. 0.0002 m/s^2 unmodeled drag/J2
+    disturbance_accel: float = 0.0
     q_pos: float = 0.0025
     q_vel: float = 4.2
     r_effort: float = 6000.0
     kp: float = 0.0018
     ki: float = 0.00001
     kd: float = 0.085
-    thruster_scale: float = 1.0  # mismatch factor for Monte Carlo dispersion
+    thruster_scale: float = 1.0
+    dry_mass_kg: float = 4500.0
+    initial_propellant_kg: float = 250.0
+    isp_s: float = 220.0
     use_ekf: bool = True
     seed: int = 42
 
@@ -61,14 +68,37 @@ def _build_controller(
     dt: float,
     init_state: np.ndarray,
     duration_s: float,
+    max_accel: float,
     dock_axis: str = "vbar",
 ):
     ctype = cfg.controller_type.lower()
+    if ctype == "mpc":
+        return MPCController(n=n, dt=dt, max_accel=max_accel, dock_axis=dock_axis)
     if ctype == "pid":
         return PIDController(kp=cfg.kp, ki=cfg.ki, kd=cfg.kd)
     if ctype == "two_impulse":
         return TwoImpulseCWController(n=n, dt=dt, initial_state=init_state, transfer_time_s=0.82 * duration_s)
     return LQRController(n=n, dt=dt, q_pos=cfg.q_pos, q_vel=cfg.q_vel, r_effort=cfg.r_effort, dock_axis=dock_axis)
+
+
+def _build_estimator(cfg: SimulationConfig, init_est: np.ndarray, n: float, dt: float):
+    if cfg.estimator_type.lower() == "ukf":
+        return RelativeNavUKF(
+            initial_state=init_est,
+            n=n,
+            dt=dt,
+            range_sigma_m=cfg.range_sigma_m,
+            angle_sigma_deg=cfg.angle_sigma_deg,
+            vel_sigma_ms=cfg.vel_sigma_ms,
+        )
+    return RelativeNavEKF(
+        initial_state=init_est,
+        n=n,
+        dt=dt,
+        range_sigma_m=cfg.range_sigma_m,
+        angle_sigma_deg=cfg.angle_sigma_deg,
+        vel_sigma_ms=cfg.vel_sigma_ms,
+    )
 
 
 def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[str, Any]:
@@ -98,59 +128,56 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
         dtype=float,
     )
 
-    ekf = RelativeNavEKF(
-        initial_state=x_true + rng.normal(0.0, [0.5, 0.5, 0.5, 0.01, 0.01, 0.01]),
-        n=n,
-        dt=dt,
-        range_sigma_m=cfg.range_sigma_m,
-        angle_sigma_deg=cfg.angle_sigma_deg,
-        vel_sigma_ms=cfg.vel_sigma_ms,
-    )
+    init_est = x_true + rng.normal(0.0, [0.5, 0.5, 0.5, 0.01, 0.01, 0.01])
+    estimator = _build_estimator(cfg, init_est=init_est, n=n, dt=dt)
     controller = _build_controller(
-        cfg, n=n, dt=dt, init_state=x_true, duration_s=duration_s, dock_axis=dock_axis
+        cfg, n=n, dt=dt, init_state=x_true, duration_s=duration_s, max_accel=max_accel, dock_axis=dock_axis
     )
 
     steps = max(1, int(round(duration_s / dt)))
     delta_v = 0.0
+    curr_mass = cfg.dry_mass_kg + cfg.initial_propellant_kg
+    prop_used_kg = 0.0
     sat_steps = 0
     corridor_violations = 0
     ekf_sq_err_sum = 0.0
     raw_sq_err_sum = 0.0
     docked_time_s: float | None = None
+    glitch_steps = {45, 110, 185, 260} if cfg.inject_glitches else set()
     history: list[dict[str, Any]] = []
 
     for step in range(steps + 1):
         t = step * dt
-
-        # Switch cleanly to close-range optical docking sensor inside 8 m (avoids bearing singularity)
+        is_glitch = step in glitch_steps
         true_range = float(np.linalg.norm(x_true[:3]))
+
         if true_range < 8.0:
             opt_sigmas = np.array([0.06, 0.06, 0.06, 0.008, 0.008, 0.008], dtype=float)
             raw_cart = x_true + rng.normal(0.0, opt_sigmas)
+            if is_glitch:
+                raw_cart[0] += 8.0
             if step > 0 and cfg.use_ekf:
-                ekf.update_cartesian(raw_cart, pos_sigma_m=0.06, vel_sigma_ms=0.008)
+                estimator.update_cartesian(
+                    raw_cart, pos_sigma_m=0.06, vel_sigma_ms=0.008, nis_gate=cfg.nis_gate
+                )
         else:
             z_meas = measurement_model(x_true) + rng.normal(0.0, meas_sigmas)
+            if is_glitch:
+                z_meas[0] += 35.0  # simulated corrupted lidar range spike
             if step > 0 and cfg.use_ekf:
-                ekf.update(z_meas)
+                estimator.update(z_meas, nis_gate=cfg.nis_gate)
             raw_cart = measurement_to_cartesian(z_meas)
 
-        x_est = ekf.x.copy() if cfg.use_ekf else raw_cart
-
+        x_est = estimator.x.copy() if cfg.use_ekf else raw_cart
         ekf_pos_err = float(np.linalg.norm(x_est[:3] - x_true[:3]))
         raw_pos_err = float(np.linalg.norm(raw_cart[:3] - x_true[:3]))
         ekf_sq_err_sum += ekf_pos_err * ekf_pos_err
         raw_sq_err_sum += raw_pos_err * raw_pos_err
 
-        safety = evaluate_safety(
-            x_true[:3],
-            dock_axis=dock_axis,
-            kos_radius_m=scen.kos_radius_m,
-        )
+        safety = evaluate_safety(x_true[:3], dock_axis=dock_axis, kos_radius_m=scen.kos_radius_m)
         if safety["corridor_violation"]:
             corridor_violations += 1
 
-        # Compute control acceleration (allow larger impulse burn cap on Two-Impulse burns)
         raw_u = controller.compute(x_est, t=t, dt=dt)
         step_cap = max_accel if cfg.controller_type != "two_impulse" else max(max_accel, 5.0)
         u_cmd, saturated = clamp_thrust(raw_u, step_cap)
@@ -159,6 +186,9 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
 
         pos_norm = float(np.linalg.norm(x_true[:3]))
         vel_norm = float(np.linalg.norm(x_true[3:]))
+        # Closing range-rate (negative when approaching target)
+        range_rate = float(np.dot(x_true[:3], x_true[3:]) / max(pos_norm, 1e-6))
+
         if docked_time_s is None and pos_norm <= scen.dock_pos_tol_m and vel_norm <= scen.dock_vel_tol_ms:
             docked_time_s = t
 
@@ -182,21 +212,21 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
                     "uy": round(float(u_cmd[1]), 5),
                     "uz": round(float(u_cmd[2]), 5),
                     "range_m": round(pos_norm, 3),
+                    "range_rate_ms": round(range_rate, 4),
                     "speed_ms": round(vel_norm, 4),
                     "delta_v": round(delta_v, 4),
+                    "propellant_used_kg": round(prop_used_kg, 3),
                     "ekf_err_m": round(ekf_pos_err, 3),
-                    "sigma3_m": round(ekf.position_3sigma(), 3),
+                    "sigma3_m": round(estimator.position_3sigma(), 3),
+                    "nis": round(float(estimator.last_nis), 2),
+                    "glitch_injected": is_glitch,
                     "in_corridor": safety["in_corridor"],
                 }
             )
 
         if step < steps:
             u_actual = u_cmd * cfg.thruster_scale
-            dist = (
-                rng.normal(0.0, cfg.disturbance_accel, size=3)
-                if cfg.disturbance_accel > 0.0
-                else None
-            )
+            dist = rng.normal(0.0, cfg.disturbance_accel, size=3) if cfg.disturbance_accel > 0.0 else None
             x_true = rk4_step(
                 x_true,
                 u_actual,
@@ -205,10 +235,17 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
                 n=n,
                 model=cfg.dynamics_model,
                 disturbance=dist,
+                enable_j2_drag=cfg.enable_j2_drag,
+                t=t,
             )
-            delta_v += float(np.linalg.norm(u_cmd)) * dt
+            step_dv = float(np.linalg.norm(u_cmd)) * dt
+            delta_v += step_dv
+            # Tsiolkovsky rocket equation propellant mass depletion
+            next_mass = curr_mass * math.exp(-step_dv / (cfg.isp_s * G0_STANDARD))
+            prop_used_kg += max(0.0, curr_mass - next_mass)
+            curr_mass = max(cfg.dry_mass_kg, next_mass)
             if cfg.use_ekf:
-                ekf.predict(u_cmd)
+                estimator.predict(u_cmd)
 
     final_pos_err = float(np.linalg.norm(x_true[:3]))
     final_vel_err = float(np.linalg.norm(x_true[3:]))
@@ -221,18 +258,22 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
     summary = {
         "controller": controller.name,
         "controller_type": cfg.controller_type,
+        "estimator_type": cfg.estimator_type.upper() if cfg.use_ekf else "NONE",
         "scenario_key": scen.key,
         "orbit_name": orbit.name,
         "dynamics_model": cfg.dynamics_model,
+        "j2_drag_enabled": cfg.enable_j2_drag,
         "duration_s": duration_s,
         "docked": docked,
         "docked_time_s": round(docked_time_s, 1) if docked_time_s is not None else None,
         "final_pos_error_m": round(final_pos_err, 4),
         "final_vel_error_ms": round(final_vel_err, 4),
         "total_delta_v_ms": round(delta_v, 4),
+        "propellant_used_kg": round(prop_used_kg, 3),
         "ekf_rmse_m": round(ekf_rmse, 4),
         "raw_sensor_rmse_m": round(raw_rmse, 4),
         "noise_reduction_pct": round(noise_reduction_pct, 1),
+        "nis_rejected_count": estimator.rejected_count,
         "corridor_violation_steps": corridor_violations,
         "saturation_pct": round(sat_steps / n_pts * 100.0, 1),
         "kos_radius_m": scen.kos_radius_m,
@@ -241,20 +282,20 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
         "final_y": round(float(x_true[1]), 4),
         "final_z": round(float(x_true[2]), 4),
     }
-
     return {"summary": summary, "history": history}
 
 
 def compare_controllers(base_cfg: SimulationConfig) -> dict[str, Any]:
-    """Run LQR, PID, and Two-Impulse CW controllers identically on the same scenario."""
+    """Run MPC, LQR, PID, and Two-Impulse CW controllers identically on the same scenario."""
+    order = ("mpc", "lqr", "pid", "two_impulse")
     results: dict[str, Any] = {}
-    for ctype in ("lqr", "pid", "two_impulse"):
+    for ctype in order:
         cfg = SimulationConfig(**{**base_cfg.__dict__, "controller_type": ctype})
         results[ctype] = run_simulation(cfg, include_history=True)
     return {
         "scenario_key": base_cfg.scenario_key,
-        "comparisons": [results[k]["summary"] for k in ("lqr", "pid", "two_impulse")],
-        "trajectories": {k: results[k]["history"] for k in ("lqr", "pid", "two_impulse")},
+        "comparisons": [results[k]["summary"] for k in order],
+        "trajectories": {k: results[k]["history"] for k in order},
     }
 
 
@@ -265,10 +306,7 @@ def run_monte_carlo(
     vel_disp_ms: float = 0.04,
     thruster_disp_pct: float = 5.0,
 ) -> dict[str, Any]:
-    """
-    Run randomized dispersion Monte Carlo trials over initial state, sensor noise,
-    and thruster scale factor to quantify docking reliability and Delta-v budget.
-    """
+    """Run randomized dispersion Monte Carlo trials over initial state, sensor noise, and thruster scale."""
     params = _resolve_params(base_cfg)
     base_init = params["initial_state"]
     rng = np.random.default_rng(base_cfg.seed + 999)

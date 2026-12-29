@@ -29,8 +29,8 @@ def test_lqr_docks_accurately_and_comparison_runs() -> None:
     assert res["summary"]["final_pos_error_m"] < 1.5
 
     comp = compare_controllers(cfg)
-    assert len(comp["comparisons"]) == 3
-    assert set(comp["trajectories"].keys()) == {"lqr", "pid", "two_impulse"}
+    assert len(comp["comparisons"]) == 4
+    assert set(comp["trajectories"].keys()) == {"mpc", "lqr", "pid", "two_impulse"}
 
 
 def test_thrust_clamp_and_corridor_safety() -> None:

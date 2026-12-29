@@ -17,11 +17,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--controller",
-        choices=["lqr", "pid", "two_impulse"],
-        default="lqr",
+        choices=["mpc", "lqr", "pid", "two_impulse"],
+        default="mpc",
     )
+    parser.add_argument("--estimator", choices=["ekf", "ukf"], default="ukf")
+    parser.add_argument("--j2-drag", action="store_true", help="Enable J2 oblateness & atmospheric drag")
+    parser.add_argument("--glitches", action="store_true", help="Inject lidar outliers to test NIS FDIR gating")
     parser.add_argument("--model", choices=["cw", "nonlinear"], default="nonlinear")
-    parser.add_argument("--compare", action="store_true", help="Compare LQR, PID, and Two-Impulse CW")
+    parser.add_argument("--compare", action="store_true", help="Compare MPC, LQR, PID, and Two-Impulse CW")
     parser.add_argument("--monte-carlo", type=int, default=0, help="Run N Monte Carlo dispersion trials")
     parser.add_argument("--json", action="store_true", help="Output JSON")
     args = parser.parse_args()
@@ -29,7 +32,10 @@ def main() -> None:
     cfg = SimulationConfig(
         scenario_key=args.scenario,
         controller_type=args.controller,
+        estimator_type=args.estimator,
         dynamics_model=args.model,
+        enable_j2_drag=args.j2_drag,
+        inject_glitches=args.glitches,
     )
 
     if args.monte_carlo > 0:
@@ -49,11 +55,12 @@ def main() -> None:
             print(json.dumps(out["comparisons"], indent=2))
             return
         print(f"=== ApogeeDock Controller Comparison ({args.scenario}, {args.model}) ===")
-        print(f"{'Controller':<18} {'Docked':<7} {'Pos Err(m)':>10} {'Vel(m/s)':>10} {'Delta-v':>9} {'EKF Red.%':>10}")
+        print(f"{'Controller':<22} {'Docked':<7} {'Pos Err(m)':>10} {'Vel(m/s)':>10} {'Delta-v':>9} {'Prop(kg)':>9} {'CorrViol':>9} {'FDIR Rej':>9}")
         for c in out["comparisons"]:
             print(
-                f"{c['controller']:<18} {str(c['docked']):<7} {c['final_pos_error_m']:>10.4f} "
-                f"{c['final_vel_error_ms']:>10.4f} {c['total_delta_v_ms']:>9.3f} {c['noise_reduction_pct']:>9.1f}%"
+                f"{c['controller']:<22} {str(c['docked']):<7} {c['final_pos_error_m']:>10.4f} "
+                f"{c['final_vel_error_ms']:>10.4f} {c['total_delta_v_ms']:>9.3f} {c['propellant_used_kg']:>9.2f} "
+                f"{c['corridor_violation_steps']:>9d} {c['nis_rejected_count']:>9d}"
             )
         return
 
