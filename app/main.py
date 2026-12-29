@@ -26,6 +26,11 @@ class SimRequest(BaseModel):
     estimator_type: str = "ekf"
     enable_j2_drag: bool = False
     inject_glitches: bool = False
+    enable_6dof: bool = True
+    enable_flight_modes: bool = False
+    inject_dropout: bool = False
+    inject_rcs_fault: bool = False
+    inject_abort: bool = False
     nis_gate: float = Field(default=25.0, ge=0.0, le=1000.0)
     duration_s: float | None = Field(default=None, ge=30.0, le=3600.0)
     dt_s: float | None = Field(default=None, ge=0.2, le=10.0)
@@ -75,6 +80,11 @@ def _to_sim_config(req: SimRequest) -> SimulationConfig:
         estimator_type=req.estimator_type,
         enable_j2_drag=req.enable_j2_drag,
         inject_glitches=req.inject_glitches,
+        enable_6dof=req.enable_6dof,
+        enable_flight_modes=req.enable_flight_modes,
+        inject_dropout=req.inject_dropout,
+        inject_rcs_fault=req.inject_rcs_fault,
+        inject_abort=req.inject_abort,
         nis_gate=req.nis_gate,
         duration_s=req.duration_s,
         dt_s=req.dt_s,

@@ -23,7 +23,12 @@
   const distSlider = document.getElementById("dist-slider");
   const ekfToggle = document.getElementById("ekf-toggle");
   const j2Toggle = document.getElementById("j2-toggle");
+  const sixdofToggle = document.getElementById("sixdof-toggle");
+  const flightmodeToggle = document.getElementById("flightmode-toggle");
   const glitchToggle = document.getElementById("glitch-toggle");
+  const dropoutToggle = document.getElementById("dropout-toggle");
+  const rcsfaultToggle = document.getElementById("rcsfault-toggle");
+  const abortToggle = document.getElementById("abort-toggle");
   const noiseVal = document.getElementById("noise-val");
   const accelVal = document.getElementById("accel-val");
   const distVal = document.getElementById("dist-val");
@@ -40,7 +45,9 @@
   const kpiDv = document.getElementById("kpi-dv");
   const kpiEkf = document.getElementById("kpi-ekf");
   const kpiFdir = document.getElementById("kpi-fdir");
+  const kpiAtt = document.getElementById("kpi-att");
   const kpiCorr = document.getElementById("kpi-corr");
+  const modeStrip = document.getElementById("mode-strip");
 
   const canvas = document.getElementById("orbit-canvas");
   const ctx = canvas.getContext("2d");
@@ -53,6 +60,8 @@
   const dvChartHost = document.getElementById("dv-chart-host");
   const phaseChartHost = document.getElementById("phase-chart-host");
   const nisChartHost = document.getElementById("nis-chart-host");
+  const attChartHost = document.getElementById("att-chart-host");
+  const torqueChartHost = document.getElementById("torque-chart-host");
   const compareTbody = document.getElementById("compare-tbody");
   const compareChartHost = document.getElementById("compare-chart-host");
   const mcKpisEl = document.getElementById("mc-kpis");
@@ -137,7 +146,12 @@
       estimator_type: estimatorSelect.value,
       dynamics_model: modelSelect.value,
       enable_j2_drag: j2Toggle.checked,
+      enable_6dof: sixdofToggle.checked,
+      enable_flight_modes: flightmodeToggle.checked,
       inject_glitches: glitchToggle.checked,
+      inject_dropout: dropoutToggle.checked,
+      inject_rcs_fault: rcsfaultToggle.checked,
+      inject_abort: abortToggle.checked,
       range_sigma_m: Number(noiseSlider.value),
       max_accel: Number(accelSlider.value),
       disturbance_accel: Number(distSlider.value),
@@ -157,6 +171,33 @@
     return data;
   }
 
+  const FLIGHT_SEQUENCE = [
+    ["FAR_APPROACH", "FAR"],
+    ["HOLD_1", "HOLD 1"],
+    ["CORRIDOR_ENTRY", "CORRIDOR"],
+    ["HOLD_2", "HOLD 2"],
+    ["FINAL_APPROACH", "FINAL"],
+    ["CAPTURE", "CAPTURE"],
+  ];
+
+  function renderModeStrip(currentMode, visitedSet) {
+    modeStrip.replaceChildren();
+    FLIGHT_SEQUENCE.forEach(([key, label]) => {
+      const span = document.createElement("span");
+      span.className = "mode-step";
+      if (currentMode === key) span.classList.add("is-active");
+      else if (visitedSet.has(key)) span.classList.add("is-visited");
+      span.textContent = label;
+      modeStrip.append(span);
+    });
+    if (currentMode === "ABORT_CAM" || visitedSet.has("ABORT_CAM")) {
+      const ab = document.createElement("span");
+      ab.className = "mode-step is-abort";
+      ab.textContent = "ABORT CAM";
+      modeStrip.append(ab);
+    }
+  }
+
   function renderSummary(s) {
     if (!s) return;
     kpiPos.textContent = `${s.final_pos_error_m.toFixed(3)} m`;
@@ -164,8 +205,16 @@
     kpiDv.textContent = `${s.total_delta_v_ms.toFixed(2)} m/s (${s.propellant_used_kg.toFixed(1)} kg)`;
     kpiEkf.textContent = `${s.noise_reduction_pct.toFixed(1)}% (${s.estimator_type})`;
     kpiFdir.textContent = `${s.nis_rejected_count} spikes`;
+    kpiAtt.textContent = s.enable_6dof ? `${s.final_att_err_deg.toFixed(2)}°` : "OFF";
     kpiCorr.textContent = `${s.corridor_violation_steps} steps`;
-    setStatus(s.docked ? "DOCKED" : "OFF-NOMINAL", s.docked ? "ok" : "warn");
+    if (s.aborted_cam) {
+      setStatus("ABORTED (CAM)", "warn");
+    } else {
+      setStatus(s.docked ? "DOCKED" : "OFF-NOMINAL", s.docked ? "ok" : "warn");
+    }
+    const visited = new Set(s.flight_modes_visited || []);
+    const lastMode = (s.flight_modes_visited && s.flight_modes_visited[s.flight_modes_visited.length - 1]) || "FINAL_APPROACH";
+    renderModeStrip(lastMode, visited);
   }
 
   function drawTrajectoryCanvas(uptoIdx) {
@@ -281,30 +330,90 @@
     ctx.font = "bold 11px ui-monospace, monospace";
     ctx.fillText("TARGET (0,0)", px(0) + 10, py(0) - 8);
 
-    // Current chaser spacecraft + thrust vector
+    // Hold-point markers when multi-hold-point sequencer is enabled
+    if (state.summary?.enable_flight_modes) {
+      const hps = axis === "rbar" ? [[-120, 0, "HP1"], [-30, 0, "HP2"]] : [[0, -120, "HP1"], [0, -30, "HP2"]];
+      hps.forEach(([hx, hy, lbl]) => {
+        const mx = px(hy);
+        const my = py(hx);
+        ctx.strokeStyle = isDark ? "#f59e0b" : "#b45309";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - 5);
+        ctx.lineTo(mx + 5, my);
+        ctx.lineTo(mx, my + 5);
+        ctx.lineTo(mx - 5, my);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.fillStyle = isDark ? "#fbbf24" : "#92400e";
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.fillText(lbl, mx + 7, my - 6);
+      });
+    }
+
+    // Current chaser spacecraft (6-DOF rotated hull + solar wings + docking probe) + thrust vector
     const cur = slice[slice.length - 1];
     const sx = px(cur.y);
     const sy = py(cur.x);
 
     const vecScale = 750;
     if (Math.hypot(cur.ux, cur.uy) > 0.0002) {
+      // Thruster plume points opposite commanded acceleration
       ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.8;
       ctx.beginPath();
       ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + cur.uy * vecScale, sy - cur.ux * vecScale);
+      ctx.lineTo(sx - cur.uy * vecScale, sy + cur.ux * vecScale);
       ctx.stroke();
     }
 
-    ctx.fillStyle = isDark ? "#38bdf8" : "#0284c7";
+    const baseHeading = axis === "rbar" ? -Math.PI / 2 : 0;
+    const yawRad = -(cur.yaw_deg || 0) * (Math.PI / 180);
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(baseHeading + yawRad);
+    // Solar wings
+    ctx.strokeStyle = isDark ? "#38bdf8" : "#0369a1";
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.arc(sx, sy, 5.5, 0, Math.PI * 2);
+    ctx.moveTo(-2, -13); ctx.lineTo(-2, 13);
+    ctx.stroke();
+    // Capsule hull triangle pointing forward toward docking port
+    ctx.fillStyle = cur.flight_mode === "ABORT_CAM" ? "#fb7185" : (isDark ? "#38bdf8" : "#0284c7");
+    ctx.beginPath();
+    ctx.moveTo(9, 0);
+    ctx.lineTo(-6, -5.5);
+    ctx.lineTo(-6, 5.5);
+    ctx.closePath();
     ctx.fill();
+    // Docking ring tip
+    ctx.fillStyle = isDark ? "#f8fafc" : "#0f172a";
+    ctx.fillRect(8, -2.5, 2.5, 5);
+    ctx.restore();
 
-    playbackReadout.textContent = `t = ${cur.t.toFixed(1)} s | Range = ${cur.range_m.toFixed(2)} m | Speed = ${cur.speed_ms.toFixed(3)} m/s`;
+    // Active anomaly / flight-mode badges
+    const badges = [];
+    if (cur.sensor_dropout) badges.push(["LIDAR BLACKOUT — FILTER COAST", "#fb7185"]);
+    if (cur.rcs_fault_active) badges.push(["RCS FAULT: 50% +X/+Y BANK + MIB", "#f59e0b"]);
+    if (cur.flight_mode === "ABORT_CAM") badges.push(["CAM ABORT — SAFE RETREAT", "#fb7185"]);
+    badges.forEach(([txt, col], idx) => {
+      ctx.fillStyle = isDark ? "rgba(15,22,34,0.88)" : "rgba(255,255,255,0.92)";
+      ctx.fillRect(14, 32 + idx * 24, 240, 20);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(14, 32 + idx * 24, 240, 20);
+      ctx.fillStyle = col;
+      ctx.font = "bold 10.5px ui-monospace, monospace";
+      ctx.fillText(txt, 22, 46 + idx * 24);
+    });
+
+    const visitedNow = new Set(slice.map((p) => p.flight_mode));
+    renderModeStrip(cur.flight_mode || "FINAL_APPROACH", visitedNow);
+
+    playbackReadout.textContent = `t = ${cur.t.toFixed(1)} s | Range = ${cur.range_m.toFixed(2)} m | Att = ${(cur.att_err_deg || 0).toFixed(2)}° | Mode = ${cur.flight_mode || "FINAL"}`;
   }
 
-  function renderSvgLineChart(host, seriesList, yLabelFormatter) {
+  function renderSvgLineChart(host, seriesList, yLabelFormatter, shadedWindows = []) {
     host.replaceChildren();
     if (!seriesList.length || !seriesList[0].points.length) return;
 
@@ -330,6 +439,17 @@
 
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+    shadedWindows.forEach(([t0, t1, color]) => {
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", xFor(t0).toFixed(1));
+      rect.setAttribute("y", String(padT));
+      rect.setAttribute("width", Math.max(2, xFor(t1) - xFor(t0)).toFixed(1));
+      rect.setAttribute("height", String(h - padT - padB));
+      rect.setAttribute("fill", color);
+      rect.setAttribute("fill-opacity", "0.18");
+      svg.append(rect);
+    });
 
     const grid = document.createElementNS(svgNS, "line");
     grid.setAttribute("x1", String(padL));
@@ -381,6 +501,19 @@
   function renderTelemetryCharts() {
     const pts = state.history;
     if (!pts.length) return;
+
+    // Detect contiguous sensor dropout windows for shaded covariance envelope overlay
+    const dropoutWindows = [];
+    let winStart = null;
+    pts.forEach((p) => {
+      if (p.sensor_dropout && winStart === null) winStart = p.t;
+      else if (!p.sensor_dropout && winStart !== null) {
+        dropoutWindows.push([winStart, p.t, "#fb7185"]);
+        winStart = null;
+      }
+    });
+    if (winStart !== null) dropoutWindows.push([winStart, pts[pts.length - 1].t, "#fb7185"]);
+
     renderSvgLineChart(
       rangeChartHost,
       [{ color: "#2dd4bf", points: pts.map((p) => [p.t, p.range_m]) }],
@@ -392,7 +525,8 @@
         { color: "#38bdf8", points: pts.map((p) => [p.t, p.ekf_err_m]) },
         { color: "#f59e0b", dash: "4 3", points: pts.map((p) => [p.t, p.sigma3_m]) },
       ],
-      (v) => `${v.toFixed(2)}m`
+      (v) => `${v.toFixed(2)}m`,
+      dropoutWindows
     );
     renderSvgLineChart(
       dvChartHost,
@@ -410,7 +544,21 @@
         { color: "#38bdf8", points: pts.map((p) => [p.t, Math.min(p.nis, 60)]) },
         { color: "#fb7185", dash: "4 3", points: [[pts[0].t, 25], [pts[pts.length - 1].t, 25]] },
       ],
-      (v) => `${v.toFixed(0)}`
+      (v) => `${v.toFixed(0)}`,
+      dropoutWindows
+    );
+    renderSvgLineChart(
+      attChartHost,
+      [
+        { color: "#2dd4bf", points: pts.map((p) => [p.t, p.att_err_deg || 0]) },
+        { color: "#f59e0b", dash: "4 3", points: pts.map((p) => [p.t, (p.omega_deg_s || 0) * 10]) },
+      ],
+      (v) => `${v.toFixed(1)}°`
+    );
+    renderSvgLineChart(
+      torqueChartHost,
+      [{ color: "#fb7185", points: pts.map((p) => [p.t, p.torque_nm || 0]) }],
+      (v) => `${v.toFixed(1)}`
     );
   }
 

@@ -6,6 +6,15 @@ from typing import Any
 
 import numpy as np
 
+from app.attitude import (
+    AttitudeController,
+    RCSThrusterMixer,
+    euler_to_quat,
+    quat_error_angle_deg,
+    quat_normalize,
+    quat_to_yaw_deg,
+    rk4_attitude_step,
+)
 from app.config import ORBIT_PRESETS, SCENARIO_PRESETS
 from app.controllers import LQRController, MPCController, PIDController, TwoImpulseCWController
 from app.dynamics import G0_STANDARD, rk4_step
@@ -22,6 +31,11 @@ class SimulationConfig:
     estimator_type: str = "ekf"  # ekf | ukf
     enable_j2_drag: bool = False
     inject_glitches: bool = False
+    enable_6dof: bool = True
+    enable_flight_modes: bool = False
+    inject_dropout: bool = False
+    inject_rcs_fault: bool = False
+    inject_abort: bool = False
     nis_gate: float = 25.0
     initial_state: list[float] | None = None
     duration_s: float | None = None
@@ -101,8 +115,20 @@ def _build_estimator(cfg: SimulationConfig, init_est: np.ndarray, n: float, dt: 
     )
 
 
+def _axis_waypoint(dist_m: float, dock_axis: str) -> np.ndarray:
+    if dock_axis == "rbar":
+        return np.array([-dist_m, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
+    return np.array([0.0, -dist_m, 0.0, 0.0, 0.0, 0.0], dtype=float)
+
+
+def _cam_abort_target(dock_axis: str) -> np.ndarray:
+    if dock_axis == "rbar":
+        return np.array([-170.0, -110.0, 20.0, 0.0, -0.05, 0.0], dtype=float)
+    return np.array([85.0, -210.0, 20.0, 0.02, -0.08, 0.0], dtype=float)
+
+
 def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[str, Any]:
-    """Run a fixed-timestep closed-loop spacecraft rendezvous simulation."""
+    """Run a fixed-timestep closed-loop 6-DOF spacecraft rendezvous simulation."""
     params = _resolve_params(cfg)
     scen = params["scenario"]
     orbit = params["orbit"]
@@ -133,6 +159,18 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
     controller = _build_controller(
         cfg, n=n, dt=dt, init_state=x_true, duration_s=duration_s, max_accel=max_accel, dock_axis=dock_axis
     )
+    att_ctrl = AttitudeController()
+    rcs_mixer = RCSThrusterMixer(mib_accel=0.0005, max_accel_per_axis=max_accel)
+
+    # Initial spacecraft attitude (6-DOF docking port starts misaligned & tumbling gently)
+    q_target = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+    if cfg.enable_6dof:
+        q_init = euler_to_quat(roll_deg=9.0, pitch_deg=-14.0, yaw_deg=28.0)
+        omega_init = np.radians([0.6, -0.4, 0.9])
+    else:
+        q_init = q_target.copy()
+        omega_init = np.zeros(3, dtype=float)
+    att_state = np.concatenate([q_init, omega_init])
 
     steps = max(1, int(round(duration_s / dt)))
     delta_v = 0.0
@@ -144,53 +182,170 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
     raw_sq_err_sum = 0.0
     docked_time_s: float | None = None
     glitch_steps = {45, 110, 185, 260} if cfg.inject_glitches else set()
+    dropout_steps = 0
+    rcs_fault_active = False
+    cam_triggered = False
+    min_post_abort_range_m: float | None = None
+
+    # Autonomous multi-hold-point flight sequencer
+    hp1 = _axis_waypoint(120.0, dock_axis)
+    hp2 = _axis_waypoint(30.0, dock_axis)
+    cam_target = _cam_abort_target(dock_axis)
+    flight_mode = "FAR_APPROACH" if cfg.enable_flight_modes else "FINAL_APPROACH"
+    modes_visited: list[str] = [flight_mode]
+    hold_timer_s = 0.0
+    hold_count = 0
     history: list[dict[str, Any]] = []
+
+    def _transition(new_mode: str) -> None:
+        nonlocal flight_mode, hold_timer_s, hold_count
+        if new_mode != flight_mode:
+            flight_mode = new_mode
+            hold_timer_s = 0.0
+            if new_mode not in modes_visited:
+                modes_visited.append(new_mode)
+            if new_mode in {"HOLD_1", "HOLD_2"}:
+                hold_count += 1
+
+    # Dropout window (solar blinding / plume impingement blackout)
+    dropout_start_s = 0.32 * duration_s
+    dropout_end_s = dropout_start_s + min(35.0, 0.10 * duration_s)
+    fault_start_s = 0.24 * duration_s
 
     for step in range(steps + 1):
         t = step * dt
         is_glitch = step in glitch_steps
+        is_dropout = bool(cfg.inject_dropout and (dropout_start_s <= t <= dropout_end_s))
+        if is_dropout:
+            dropout_steps += 1
+
+        if cfg.inject_rcs_fault and not rcs_fault_active and t >= fault_start_s:
+            rcs_fault_active = True
+            # Fail one redundant jet on +X and +Y body banks (50% bank authority loss)
+            rcs_mixer.inject_fault((0, 4))
+
         true_range = float(np.linalg.norm(x_true[:3]))
 
         if true_range < 8.0:
             opt_sigmas = np.array([0.06, 0.06, 0.06, 0.008, 0.008, 0.008], dtype=float)
             raw_cart = x_true + rng.normal(0.0, opt_sigmas)
-            if is_glitch:
+            if is_glitch and not is_dropout:
                 raw_cart[0] += 8.0
-            if step > 0 and cfg.use_ekf:
+            if step > 0 and cfg.use_ekf and not is_dropout:
                 estimator.update_cartesian(
                     raw_cart, pos_sigma_m=0.06, vel_sigma_ms=0.008, nis_gate=cfg.nis_gate
                 )
         else:
             z_meas = measurement_model(x_true) + rng.normal(0.0, meas_sigmas)
-            if is_glitch:
+            if is_glitch and not is_dropout:
                 z_meas[0] += 35.0  # simulated corrupted lidar range spike
-            if step > 0 and cfg.use_ekf:
+            if step > 0 and cfg.use_ekf and not is_dropout:
                 estimator.update(z_meas, nis_gate=cfg.nis_gate)
             raw_cart = measurement_to_cartesian(z_meas)
 
-        x_est = estimator.x.copy() if cfg.use_ekf else raw_cart
+        if is_dropout and cfg.use_ekf:
+            x_est = estimator.x.copy()
+            # Keep raw_cart at last predicted position during blackout (sensor offline)
+            raw_cart_display = x_est
+        else:
+            x_est = estimator.x.copy() if cfg.use_ekf else raw_cart
+            raw_cart_display = raw_cart
+
         ekf_pos_err = float(np.linalg.norm(x_est[:3] - x_true[:3]))
         raw_pos_err = float(np.linalg.norm(raw_cart[:3] - x_true[:3]))
         ekf_sq_err_sum += ekf_pos_err * ekf_pos_err
         raw_sq_err_sum += raw_pos_err * raw_pos_err
 
         safety = evaluate_safety(x_true[:3], dock_axis=dock_axis, kos_radius_m=scen.kos_radius_m)
-        if safety["corridor_violation"]:
+        if safety["corridor_violation"] and not cam_triggered:
             corridor_violations += 1
 
-        raw_u = controller.compute(x_est, t=t, dt=dt)
+        # Trigger autonomous Collision Avoidance Maneuver (CAM) abort if enabled
+        if cfg.inject_abort and not cam_triggered and (true_range < 55.0 or t >= 0.36 * duration_s):
+            cam_triggered = True
+            _transition("ABORT_CAM")
+        if cam_triggered:
+            min_post_abort_range_m = (
+                true_range if min_post_abort_range_m is None else min(min_post_abort_range_m, true_range)
+            )
+
+        # Determine active guidance waypoint from flight-mode state machine
+        ref_state: np.ndarray | None = None
+        if cam_triggered:
+            ref_state = cam_target
+        elif cfg.enable_flight_modes and cfg.controller_type != "two_impulse":
+            if flight_mode == "FAR_APPROACH":
+                ref_state = hp1
+                if float(np.linalg.norm(x_est[:3] - hp1[:3])) < 8.0:
+                    _transition("HOLD_1")
+            elif flight_mode == "HOLD_1":
+                ref_state = hp1
+                hold_timer_s += dt
+                if hold_timer_s >= 18.0:
+                    _transition("CORRIDOR_ENTRY")
+            elif flight_mode == "CORRIDOR_ENTRY":
+                ref_state = hp2
+                if float(np.linalg.norm(x_est[:3] - hp2[:3])) < 5.0:
+                    _transition("HOLD_2")
+            elif flight_mode == "HOLD_2":
+                ref_state = hp2
+                hold_timer_s += dt
+                if hold_timer_s >= 10.0:
+                    _transition("FINAL_APPROACH")
+            elif flight_mode in {"FINAL_APPROACH", "CAPTURE"}:
+                ref_state = np.zeros(6, dtype=float)
+
+        # 6-DOF Attitude sensor reading & torque control
+        if cfg.enable_6dof:
+            q_meas = quat_normalize(att_state[:4] + rng.normal(0.0, 0.0005, size=4))
+            omega_meas = att_state[4:7] + rng.normal(0.0, math.radians(0.02), size=3)
+            tau_cmd, _att_sat = att_ctrl.compute(q_meas, omega_meas, q_target)
+            att_err_deg = quat_error_angle_deg(q_target, att_state[:4])
+            omega_deg_s = math.degrees(float(np.linalg.norm(att_state[4:7])))
+            yaw_deg = quat_to_yaw_deg(att_state[:4])
+        else:
+            tau_cmd = np.zeros(3, dtype=float)
+            att_err_deg = 0.0
+            omega_deg_s = 0.0
+            yaw_deg = 0.0
+
+        # Translation guidance & RCS thruster allocation
+        if cam_triggered:
+            # Emergency CAM safe-retreat burn (uses feedback controller toward safe drift ellipse)
+            err_cam = cam_target[:3] - x_est[:3]
+            vel_cam = cam_target[3:] - x_est[3:]
+            raw_u = 0.006 * err_cam + 0.14 * vel_cam
+        else:
+            raw_u = controller.compute(x_est, t=t, dt=dt, ref_state=ref_state)
+
         step_cap = max_accel if cfg.controller_type != "two_impulse" else max(max_accel, 5.0)
         u_cmd, saturated = clamp_thrust(raw_u, step_cap)
         if saturated:
             sat_steps += 1
 
+        # Apply RCS thruster allocation / fault / MIB quantization when active
+        if cfg.inject_rcs_fault and cfg.controller_type != "two_impulse":
+            u_realized, _ = rcs_mixer.allocate(
+                u_cmd, att_state[:4], enable_mib=True, max_accel_cap=step_cap
+            )
+        else:
+            u_realized = u_cmd
+
         pos_norm = float(np.linalg.norm(x_true[:3]))
         vel_norm = float(np.linalg.norm(x_true[3:]))
-        # Closing range-rate (negative when approaching target)
         range_rate = float(np.dot(x_true[:3], x_true[3:]) / max(pos_norm, 1e-6))
 
-        if docked_time_s is None and pos_norm <= scen.dock_pos_tol_m and vel_norm <= scen.dock_vel_tol_ms:
+        att_ok = (not cfg.enable_6dof) or (att_err_deg <= 5.0 and omega_deg_s <= 0.5)
+        if (
+            not cam_triggered
+            and docked_time_s is None
+            and pos_norm <= scen.dock_pos_tol_m
+            and vel_norm <= scen.dock_vel_tol_ms
+            and att_ok
+        ):
             docked_time_s = t
+            if cfg.enable_flight_modes:
+                _transition("CAPTURE")
 
         if include_history:
             history.append(
@@ -205,12 +360,12 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
                     "est_x": round(float(x_est[0]), 3),
                     "est_y": round(float(x_est[1]), 3),
                     "est_z": round(float(x_est[2]), 3),
-                    "raw_x": round(float(raw_cart[0]), 3),
-                    "raw_y": round(float(raw_cart[1]), 3),
-                    "raw_z": round(float(raw_cart[2]), 3),
-                    "ux": round(float(u_cmd[0]), 5),
-                    "uy": round(float(u_cmd[1]), 5),
-                    "uz": round(float(u_cmd[2]), 5),
+                    "raw_x": round(float(raw_cart_display[0]), 3),
+                    "raw_y": round(float(raw_cart_display[1]), 3),
+                    "raw_z": round(float(raw_cart_display[2]), 3),
+                    "ux": round(float(u_realized[0]), 5),
+                    "uy": round(float(u_realized[1]), 5),
+                    "uz": round(float(u_realized[2]), 5),
                     "range_m": round(pos_norm, 3),
                     "range_rate_ms": round(range_rate, 4),
                     "speed_ms": round(vel_norm, 4),
@@ -220,12 +375,19 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
                     "sigma3_m": round(estimator.position_3sigma(), 3),
                     "nis": round(float(estimator.last_nis), 2),
                     "glitch_injected": is_glitch,
+                    "sensor_dropout": is_dropout,
+                    "rcs_fault_active": rcs_fault_active,
+                    "flight_mode": flight_mode,
+                    "att_err_deg": round(att_err_deg, 3),
+                    "omega_deg_s": round(omega_deg_s, 3),
+                    "yaw_deg": round(yaw_deg, 2),
+                    "torque_nm": round(float(np.linalg.norm(tau_cmd)), 3),
                     "in_corridor": safety["in_corridor"],
                 }
             )
 
         if step < steps:
-            u_actual = u_cmd * cfg.thruster_scale
+            u_actual = u_realized * cfg.thruster_scale
             dist = rng.normal(0.0, cfg.disturbance_accel, size=3) if cfg.disturbance_accel > 0.0 else None
             x_true = rk4_step(
                 x_true,
@@ -238,7 +400,11 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
                 enable_j2_drag=cfg.enable_j2_drag,
                 t=t,
             )
-            step_dv = float(np.linalg.norm(u_cmd)) * dt
+            if cfg.enable_6dof:
+                att_state = rk4_attitude_step(
+                    att_state, tau_cmd, dt=dt, inertia=att_ctrl.inertia, inv_inertia=att_ctrl.inv_inertia
+                )
+            step_dv = float(np.linalg.norm(u_realized)) * dt
             delta_v += step_dv
             # Tsiolkovsky rocket equation propellant mass depletion
             next_mass = curr_mass * math.exp(-step_dv / (cfg.isp_s * G0_STANDARD))
@@ -249,7 +415,15 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
 
     final_pos_err = float(np.linalg.norm(x_true[:3]))
     final_vel_err = float(np.linalg.norm(x_true[3:]))
-    docked = final_pos_err <= max(scen.dock_pos_tol_m, 1.5) and final_vel_err <= max(scen.dock_vel_tol_ms, 0.15)
+    final_att_err_deg = quat_error_angle_deg(q_target, att_state[:4]) if cfg.enable_6dof else 0.0
+    final_omega_deg_s = math.degrees(float(np.linalg.norm(att_state[4:7]))) if cfg.enable_6dof else 0.0
+    attitude_locked = (not cfg.enable_6dof) or (final_att_err_deg <= 5.0 and final_omega_deg_s <= 0.5)
+    docked = (
+        not cam_triggered
+        and final_pos_err <= max(scen.dock_pos_tol_m, 1.5)
+        and final_vel_err <= max(scen.dock_vel_tol_ms, 0.15)
+        and attitude_locked
+    )
     n_pts = steps + 1
     ekf_rmse = math.sqrt(ekf_sq_err_sum / n_pts)
     raw_rmse = math.sqrt(raw_sq_err_sum / n_pts)
@@ -263,11 +437,23 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
         "orbit_name": orbit.name,
         "dynamics_model": cfg.dynamics_model,
         "j2_drag_enabled": cfg.enable_j2_drag,
+        "enable_6dof": cfg.enable_6dof,
+        "enable_flight_modes": cfg.enable_flight_modes,
         "duration_s": duration_s,
         "docked": docked,
         "docked_time_s": round(docked_time_s, 1) if docked_time_s is not None else None,
         "final_pos_error_m": round(final_pos_err, 4),
         "final_vel_error_ms": round(final_vel_err, 4),
+        "final_att_err_deg": round(final_att_err_deg, 3),
+        "final_omega_deg_s": round(final_omega_deg_s, 3),
+        "attitude_locked": attitude_locked,
+        "flight_modes_visited": modes_visited,
+        "hold_count": hold_count,
+        "dropout_steps": dropout_steps,
+        "rcs_fault_injected": rcs_fault_active,
+        "mib_pulses": rcs_mixer.pulse_count,
+        "aborted_cam": cam_triggered,
+        "min_post_abort_range_m": round(min_post_abort_range_m, 2) if min_post_abort_range_m is not None else None,
         "total_delta_v_ms": round(delta_v, 4),
         "propellant_used_kg": round(prop_used_kg, 3),
         "ekf_rmse_m": round(ekf_rmse, 4),

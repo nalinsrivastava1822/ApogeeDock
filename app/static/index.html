@@ -14,7 +14,7 @@
       <span class="brand-mark" aria-hidden="true">AD</span>
       <div>
         <h1>ApogeeDock</h1>
-        <p class="subtitle">CW &amp; Nonlinear J2/Drag Dynamics &middot; UKF / EKF &amp; NIS FDIR &middot; MPC / LQR / PID &middot; Monte Carlo</p>
+        <p class="subtitle">6-DOF Quaternion Attitude &middot; J2/Drag &middot; UKF/EKF &amp; NIS FDIR &middot; MPC/LQR/PID &middot; RCS Fault Mixer</p>
       </div>
     </div>
     <div class="header-actions">
@@ -43,6 +43,10 @@
     <div class="kpi">
       <span class="kpi-label">FDIR Outliers Rej.</span>
       <strong id="kpi-fdir">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Attitude Error</span>
+      <strong id="kpi-att">—</strong>
     </div>
     <div class="kpi">
       <span class="kpi-label">Corridor Violations</span>
@@ -126,8 +130,35 @@
         </div>
 
         <div class="checkbox-row">
+          <input type="checkbox" id="sixdof-toggle" name="enable_6dof" checked>
+          <label for="sixdof-toggle">Enable 6-DOF Quaternion Attitude Lock</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="flightmode-toggle" name="enable_flight_modes">
+          <label for="flightmode-toggle">Multi-Hold-Point Sequencer (HP1 &rarr; HP2)</label>
+        </div>
+
+        <p class="field-group-label">Fault &amp; Anomaly Injection</p>
+
+        <div class="checkbox-row">
           <input type="checkbox" id="glitch-toggle" name="inject_glitches">
-          <label for="glitch-toggle">Inject Lidar Glitches (Test NIS FDIR Gate)</label>
+          <label for="glitch-toggle">Inject Lidar Glitches (NIS FDIR Gate)</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="dropout-toggle" name="inject_dropout">
+          <label for="dropout-toggle">Inject Lidar Blackout (35 s Sun Glare)</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="rcsfault-toggle" name="inject_rcs_fault">
+          <label for="rcsfault-toggle">Inject RCS Jet Fault + PWM/MIB Quant.</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="abort-toggle" name="inject_abort">
+          <label for="abort-toggle">Trigger Autonomous CAM Abort</label>
         </div>
 
         <div id="sim-feedback" class="form-feedback" role="status" aria-live="polite"></div>
@@ -154,6 +185,7 @@
           <!-- Tab 1: Live Trajectory Canvas -->
           <div role="tabpanel" aria-labelledby="tab-trajectory" tabindex="0">
             <div class="tab-panel-inner">
+              <div id="mode-strip" class="mode-strip" aria-label="Autonomous flight sequencer mode"></div>
               <div class="canvas-toolbar">
                 <span class="hint">Legend: <strong>Solid</strong> True Path &middot; <strong>Dashed</strong> Filter Estimate &middot; <strong>Dots</strong> Raw Lidar &middot; <strong>Cone</strong> &plusmn;15&deg; Approach Corridor</span>
                 <span id="playback-readout" class="mono-val">t = 0.0 s</span>
@@ -192,6 +224,14 @@
                 <figure class="chart-card">
                   <figcaption>FDIR Innovation Statistic (NIS vs &chi;&sup2;=25 Gate)</figcaption>
                   <div id="nis-chart-host" class="svg-host"></div>
+                </figure>
+                <figure class="chart-card">
+                  <figcaption>6-DOF Attitude Error (&deg;) &amp; 10&times; Body Rate (&deg;/s)</figcaption>
+                  <div id="att-chart-host" class="svg-host"></div>
+                </figure>
+                <figure class="chart-card">
+                  <figcaption>Reaction-Wheel Control Torque (N&middot;m)</figcaption>
+                  <div id="torque-chart-host" class="svg-host"></div>
                 </figure>
               </div>
             </div>

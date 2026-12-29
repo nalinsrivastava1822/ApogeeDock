@@ -23,6 +23,11 @@ def main() -> None:
     parser.add_argument("--estimator", choices=["ekf", "ukf"], default="ukf")
     parser.add_argument("--j2-drag", action="store_true", help="Enable J2 oblateness & atmospheric drag")
     parser.add_argument("--glitches", action="store_true", help="Inject lidar outliers to test NIS FDIR gating")
+    parser.add_argument("--flight-modes", action="store_true", help="Enable multi-hold-point sequencer (HP1 -> HP2)")
+    parser.add_argument("--dropout", action="store_true", help="Inject 35s solar-blinding lidar blackout")
+    parser.add_argument("--rcs-fault", action="store_true", help="Inject redundant RCS jet failure + MIB PWM")
+    parser.add_argument("--abort-cam", action="store_true", help="Trigger autonomous CAM safe-retreat abort")
+    parser.add_argument("--no-6dof", action="store_true", help="Disable 6-DOF quaternion attitude simulation")
     parser.add_argument("--model", choices=["cw", "nonlinear"], default="nonlinear")
     parser.add_argument("--compare", action="store_true", help="Compare MPC, LQR, PID, and Two-Impulse CW")
     parser.add_argument("--monte-carlo", type=int, default=0, help="Run N Monte Carlo dispersion trials")
@@ -36,6 +41,11 @@ def main() -> None:
         dynamics_model=args.model,
         enable_j2_drag=args.j2_drag,
         inject_glitches=args.glitches,
+        enable_6dof=not args.no_6dof,
+        enable_flight_modes=args.flight_modes,
+        inject_dropout=args.dropout,
+        inject_rcs_fault=args.rcs_fault,
+        inject_abort=args.abort_cam,
     )
 
     if args.monte_carlo > 0:
@@ -73,8 +83,12 @@ def main() -> None:
     print(f"Docked            : {res['docked']} (t={res['docked_time_s']}s)")
     print(f"Final Pos Error   : {res['final_pos_error_m']:.4f} m")
     print(f"Final Vel Error   : {res['final_vel_error_ms']:.4f} m/s")
-    print(f"Total Delta-v     : {res['total_delta_v_ms']:.4f} m/s")
+    print(f"Attitude Err/Rate : {res['final_att_err_deg']:.3f} deg / {res['final_omega_deg_s']:.3f} deg/s (locked={res['attitude_locked']})")
+    print(f"Flight Modes      : {' -> '.join(res['flight_modes_visited'])}")
+    print(f"Total Delta-v     : {res['total_delta_v_ms']:.4f} m/s ({res['propellant_used_kg']:.2f} kg prop)")
     print(f"EKF vs Raw RMSE   : {res['ekf_rmse_m']:.3f} m vs {res['raw_sensor_rmse_m']:.3f} m ({res['noise_reduction_pct']:.1f}% reduction)")
+    if res["dropout_steps"] or res["rcs_fault_injected"] or res["aborted_cam"]:
+        print(f"Anomalies         : dropout_steps={res['dropout_steps']}, rcs_fault={res['rcs_fault_injected']}, mib_pulses={res['mib_pulses']}, aborted_cam={res['aborted_cam']} (min_range={res['min_post_abort_range_m']} m)")
 
 
 if __name__ == "__main__":
