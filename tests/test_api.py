@@ -54,3 +54,25 @@ def test_rest_and_websocket_endpoints() -> None:
                     saw_complete = True
                     break
             assert saw_frame and saw_complete
+
+
+def test_api_error_handling_and_extreme_bounds() -> None:
+    with TestClient(app) as client:
+        assert client.post("/api/simulate", json={"controller_type": "invalid"}).status_code == 400
+        assert client.post("/api/simulate", json={"dynamics_model": "invalid"}).status_code == 400
+        assert client.post("/api/simulate", json={"duration_s": 5}).status_code == 422
+        assert client.post("/api/monte-carlo", json={"trials": 2}).status_code == 422
+
+        for payload in (
+            {"scenario_key": "vbar_approach", "duration_s": 30.0, "dt_s": 0.2},
+            {"scenario_key": "vbar_approach", "duration_s": 3600.0, "dt_s": 10.0, "controller_type": "two_impulse"},
+            {"scenario_key": "vbar_approach", "range_sigma_m": 20.0, "angle_sigma_deg": 5.0, "vel_sigma_ms": 1.0},
+            {"scenario_key": "vbar_approach", "range_sigma_m": 0.0, "angle_sigma_deg": 0.0, "vel_sigma_ms": 0.0},
+            {"scenario_key": "vbar_approach", "max_accel": 0.005, "disturbance_accel": 0.02},
+        ):
+            assert client.post("/api/simulate", json=payload).status_code == 200
+
+        with client.websocket_connect("/ws/simulate") as ws:
+            ws.send_json({"controller_type": "bogus"})
+            msg = ws.receive_json()
+            assert msg["type"] == "error"
