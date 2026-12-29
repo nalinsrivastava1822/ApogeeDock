@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>ApogeeDock — Autonomous Spacecraft Rendezvous &amp; Docking Simulator</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">AD</span>
+      <div>
+        <h1>ApogeeDock</h1>
+        <p class="subtitle">Clohessy-Wiltshire Relative Dynamics &middot; EKF Sensor Fusion &middot; LQR / PID &middot; Monte Carlo</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="mission-status" class="status-pill" role="status" aria-live="polite">STANDBY</span>
+      <button id="export-csv-btn" type="button" class="btn btn-secondary btn-sm">Export CSV</button>
+    </div>
+  </header>
+
+  <section class="kpi-strip" aria-label="Mission telemetry summary">
+    <div class="kpi">
+      <span class="kpi-label">Docking Pos Error</span>
+      <strong id="kpi-pos">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Docking Vel Error</span>
+      <strong id="kpi-vel">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Total &Delta;v Budget</span>
+      <strong id="kpi-dv">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">EKF Noise Reduction</span>
+      <strong id="kpi-ekf">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Corridor Violations</span>
+      <strong id="kpi-corr">—</strong>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Thruster Saturation</span>
+      <strong id="kpi-sat">—</strong>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Configuration Controls -->
+    <aside class="card control-panel" aria-label="Simulation configuration">
+      <h2>Mission Parameters</h2>
+      <form id="sim-form" novalidate>
+        <div class="field">
+          <label for="scenario-select">Rendezvous Scenario</label>
+          <select id="scenario-select" name="scenario_key"></select>
+        </div>
+
+        <div class="field">
+          <label for="orbit-select">Reference Orbit</label>
+          <select id="orbit-select" name="orbit_key"></select>
+        </div>
+
+        <div class="field">
+          <label for="controller-select">Guidance &amp; Control Law</label>
+          <select id="controller-select" name="controller_type">
+            <option value="lqr">LQR — Optimal Discrete Riccati (DARE)</option>
+            <option value="pid">PID — Baseline 3-Axis w/ Anti-Windup</option>
+            <option value="two_impulse">CW Two-Impulse — Analytical Lambert Targeting</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="model-select">Truth Dynamics Model</label>
+          <select id="model-select" name="dynamics_model">
+            <option value="nonlinear">Nonlinear Two-Body LVLH (Realistic)</option>
+            <option value="cw">Linear Clohessy-Wiltshire (Ideal)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <div class="slider-header">
+            <label for="noise-slider">Lidar Range Noise (&sigma;<sub>r</sub>)</label>
+            <span id="noise-val" class="mono-val">0.6 m</span>
+          </div>
+          <input type="range" id="noise-slider" name="range_sigma_m" min="0.1" max="5.0" step="0.1" value="0.6" aria-valuetext="0.6 meters">
+        </div>
+
+        <div class="field">
+          <div class="slider-header">
+            <label for="accel-slider">Max Thruster Accel</label>
+            <span id="accel-val" class="mono-val">0.050 m/s&sup2;</span>
+          </div>
+          <input type="range" id="accel-slider" name="max_accel" min="0.01" max="0.15" step="0.005" value="0.05" aria-valuetext="0.050 meters per second squared">
+        </div>
+
+        <div class="field">
+          <div class="slider-header">
+            <label for="dist-slider">Unmodeled Disturbance</label>
+            <span id="dist-val" class="mono-val">0.0000 m/s&sup2;</span>
+          </div>
+          <input type="range" id="dist-slider" name="disturbance_accel" min="0" max="0.002" step="0.0001" value="0" aria-valuetext="0 meters per second squared">
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="ekf-toggle" name="use_ekf" checked>
+          <label for="ekf-toggle">Enable Extended Kalman Filter (EKF)</label>
+        </div>
+
+        <div id="sim-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+        <div class="btn-stack">
+          <button id="run-live-btn" type="submit" class="btn btn-primary btn-block">Run Live Simulation (WS)</button>
+          <button id="compare-btn" type="button" class="btn btn-secondary btn-block">Compare LQR vs PID vs CW</button>
+          <button id="mc-btn" type="button" class="btn btn-secondary btn-block">Run Monte Carlo (80 Trials)</button>
+        </div>
+      </form>
+    </aside>
+
+    <!-- Right Visualization Deck -->
+    <section class="card deck-card" aria-label="Telemetry and visualization views">
+      <div class="tabs">
+        <div class="tablist" focusgroup="tablist nomemory" aria-label="Mission views">
+          <button type="button" id="tab-trajectory" role="tab" aria-selected="true" focusgroupstart>LVLH Trajectory</button>
+          <button type="button" id="tab-telemetry" role="tab" aria-selected="false">Telemetry &amp; EKF</button>
+          <button type="button" id="tab-compare" role="tab" aria-selected="false">Controller Comparison</button>
+          <button type="button" id="tab-montecarlo" role="tab" aria-selected="false">Monte Carlo Dispersion</button>
+        </div>
+
+        <div class="tab-panels">
+          <!-- Tab 1: Live Trajectory Canvas -->
+          <div role="tabpanel" aria-labelledby="tab-trajectory" tabindex="0">
+            <div class="tab-panel-inner">
+              <div class="canvas-toolbar">
+                <span class="hint">Legend: <strong>Solid</strong> True Path &middot; <strong>Dashed</strong> EKF Estimate &middot; <strong>Dots</strong> Raw Lidar &middot; <strong>Cone</strong> &plusmn;15&deg; Approach Corridor</span>
+                <span id="playback-readout" class="mono-val">t = 0.0 s</span>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="orbit-canvas" width="900" height="440" aria-label="LVLH V-bar versus R-bar spacecraft docking trajectory"></canvas>
+              </div>
+              <div class="playback-bar">
+                <button id="play-pause-btn" type="button" class="btn btn-secondary btn-sm">Play / Pause</button>
+                <label for="playback-slider" class="visually-hidden">Playback time step</label>
+                <input type="range" id="playback-slider" min="0" max="100" step="1" value="0" aria-valuetext="Step 0">
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Telemetry & EKF Charts -->
+          <div role="tabpanel" aria-labelledby="tab-telemetry" hidden="until-found">
+            <div class="tab-panel-inner">
+              <div class="charts-grid">
+                <figure class="chart-card">
+                  <figcaption>Range to Docking Port (m)</figcaption>
+                  <div id="range-chart-host" class="svg-host"></div>
+                </figure>
+                <figure class="chart-card">
+                  <figcaption>EKF Position Error (m) vs 3&sigma; Bound</figcaption>
+                  <div id="ekf-chart-host" class="svg-host"></div>
+                </figure>
+                <figure class="chart-card">
+                  <figcaption>Cumulative Fuel Used (&Delta;v, m/s)</figcaption>
+                  <div id="dv-chart-host" class="svg-host"></div>
+                </figure>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Controller Comparison -->
+          <div role="tabpanel" aria-labelledby="tab-compare" hidden="until-found">
+            <div class="tab-panel-inner">
+              <div tabindex="0" role="region" aria-label="Controller benchmark comparison" class="table-wrapper">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Controller</th>
+                      <th>Docked</th>
+                      <th class="num">Pos Err (m)</th>
+                      <th class="num">Vel Err (m/s)</th>
+                      <th class="num">Total &Delta;v (m/s)</th>
+                      <th class="num">EKF Red. %</th>
+                      <th class="num">Sat. %</th>
+                    </tr>
+                  </thead>
+                  <tbody id="compare-tbody">
+                    <tr><td colspan="7" class="empty-cell">Click "Compare LQR vs PID vs CW" to benchmark all three guidance laws.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figure class="chart-card mt-1">
+                <figcaption>Range Convergence Comparison (LQR vs PID vs CW Two-Impulse)</figcaption>
+                <div id="compare-chart-host" class="svg-host"></div>
+              </figure>
+            </div>
+          </div>
+
+          <!-- Tab 4: Monte Carlo Dispersion -->
+          <div role="tabpanel" aria-labelledby="tab-montecarlo" hidden="until-found">
+            <div class="tab-panel-inner">
+              <div id="mc-kpis" class="mc-kpi-grid"></div>
+              <figure class="chart-card">
+                <figcaption>Final Docking Position Dispersion (R-bar x vs V-bar y) &amp; Tolerance Ring</figcaption>
+                <div id="mc-chart-host" class="svg-host svg-host-tall"></div>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>ApogeeDock &mdash; Built by Nalin &middot; Autonomous Orbital Rendezvous &amp; Control Simulation</p>
+  </footer>
+</body>
+</html>
