@@ -31,7 +31,7 @@ class SimRequest(BaseModel):
     vel_sigma_ms: float = Field(default=0.025, ge=0.0, le=1.0)
     disturbance_accel: float = Field(default=0.0, ge=0.0, le=0.02)
     q_pos: float = Field(default=0.0025, ge=0.0001, le=10.0)
-    q_vel: float = Field(default=2.0, ge=0.01, le=200.0)
+    q_vel: float = Field(default=4.2, ge=0.01, le=200.0)
     r_effort: float = Field(default=6000.0, ge=1.0, le=50000.0)
     kp: float = Field(default=0.0018, ge=0.0001, le=1.0)
     ki: float = Field(default=0.00001, ge=0.0, le=0.05)

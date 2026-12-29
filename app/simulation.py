@@ -28,7 +28,7 @@ class SimulationConfig:
     vel_sigma_ms: float = 0.025
     disturbance_accel: float = 0.0  # e.g. 0.0002 m/s^2 unmodeled drag/J2
     q_pos: float = 0.0025
-    q_vel: float = 2.0
+    q_vel: float = 4.2
     r_effort: float = 6000.0
     kp: float = 0.0018
     ki: float = 0.00001
@@ -55,13 +55,20 @@ def _resolve_params(cfg: SimulationConfig) -> dict[str, Any]:
     }
 
 
-def _build_controller(cfg: SimulationConfig, n: float, dt: float, init_state: np.ndarray, duration_s: float):
+def _build_controller(
+    cfg: SimulationConfig,
+    n: float,
+    dt: float,
+    init_state: np.ndarray,
+    duration_s: float,
+    dock_axis: str = "vbar",
+):
     ctype = cfg.controller_type.lower()
     if ctype == "pid":
         return PIDController(kp=cfg.kp, ki=cfg.ki, kd=cfg.kd)
     if ctype == "two_impulse":
         return TwoImpulseCWController(n=n, dt=dt, initial_state=init_state, transfer_time_s=0.82 * duration_s)
-    return LQRController(n=n, dt=dt, q_pos=cfg.q_pos, q_vel=cfg.q_vel, r_effort=cfg.r_effort)
+    return LQRController(n=n, dt=dt, q_pos=cfg.q_pos, q_vel=cfg.q_vel, r_effort=cfg.r_effort, dock_axis=dock_axis)
 
 
 def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[str, Any]:
@@ -99,7 +106,9 @@ def run_simulation(cfg: SimulationConfig, include_history: bool = True) -> dict[
         angle_sigma_deg=cfg.angle_sigma_deg,
         vel_sigma_ms=cfg.vel_sigma_ms,
     )
-    controller = _build_controller(cfg, n=n, dt=dt, init_state=x_true, duration_s=duration_s)
+    controller = _build_controller(
+        cfg, n=n, dt=dt, init_state=x_true, duration_s=duration_s, dock_axis=dock_axis
+    )
 
     steps = max(1, int(round(duration_s / dt)))
     delta_v = 0.0

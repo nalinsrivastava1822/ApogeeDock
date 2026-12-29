@@ -63,13 +63,13 @@ flowchart LR
 
 ## Verified Benchmark Results (`vbar_approach`, Nonlinear Two-Body Truth)
 
-| Controller | Docked | Pos Err (m) | Vel Err (m/s) | Total `Δv` (m/s) | EKF Noise Reduction |
-|---|---|---:|---:|---:|---:|
-| **LQR (Optimal DARE)** | `True` | `0.0572` | `0.0016` | `4.970` | `80.3%` |
-| **PID (Baseline)** | `True` | `0.1130` | `0.0022` | `6.104` | `80.2%` |
-| **CW Two-Impulse** | `True` | `0.0256` | `0.0053` | `1.180` | `82.2%` |
+| Controller | Docked | Pos Err (m) | Vel Err (m/s) | Total `Δv` (m/s) | EKF Noise Reduction | Corridor Violations |
+|---|---|---:|---:|---:|---:|---:|
+| **LQR (Optimal DARE)** | `True` | `0.0401` | `0.0020` | `4.708` | `80.6%` | `0` |
+| **PID (Baseline)** | `True` | `0.1130` | `0.0022` | `6.104` | `80.2%` | `2` |
+| **CW Two-Impulse** | `True` | `0.0225` | `0.0072` | `1.240` | `82.2%` | `110` |
 
-- **Monte Carlo Dispersion (50 trials, LQR, `±12 m` pos / `±0.04 m/s` vel / `±5%` thruster mismatch):** `100.0%` docking success, mean/P95 position error `0.059 m / 0.115 m`, mean/P95 `Δv` `4.991 / 5.364 m/s`.
+- **Tests (`pytest -v`):** `11 passed` (including zero-noise EKF singular-matrix guard, RK4 vs analytical `Φ(t)`, finite-difference Jacobian, and DARE eigenvalue stability).
 
 ## Running Tests
 

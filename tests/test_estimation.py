@@ -33,3 +33,17 @@ def test_ekf_significantly_reduces_sensor_noise() -> None:
     summary = run_simulation(cfg, include_history=False)["summary"]
     assert summary["ekf_rmse_m"] < summary["raw_sensor_rmse_m"]
     assert summary["noise_reduction_pct"] > 20.0
+
+
+def test_ekf_handles_zero_noise_without_singular_matrix() -> None:
+    cfg = SimulationConfig(
+        scenario_key="vbar_approach",
+        controller_type="lqr",
+        range_sigma_m=0.0,
+        angle_sigma_deg=0.0,
+        vel_sigma_ms=0.0,
+        use_ekf=True,
+        seed=1,
+    )
+    summary = run_simulation(cfg, include_history=False)["summary"]
+    assert summary["docked"] is True

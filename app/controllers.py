@@ -44,12 +44,18 @@ class LQRController:
         n: float,
         dt: float,
         q_pos: float = 0.0025,
-        q_vel: float = 2.0,
+        q_vel: float = 4.2,
         r_effort: float = 6000.0,
+        dock_axis: str = "vbar",
     ) -> None:
         A_c, B_c = cw_continuous_matrices(n)
         self.A_d, self.B_d = discretize_zoh(A_c, B_c, dt)
-        self.Q = np.diag([q_pos, q_pos, q_pos, q_vel, q_vel, q_vel])
+        # Weight lateral/off-axis deviations tighter to keep spacecraft centered in approach corridor
+        if dock_axis == "rbar":
+            pos_w = [q_pos, q_pos * 8.0, q_pos * 8.0]
+        else:
+            pos_w = [q_pos * 8.0, q_pos, q_pos * 8.0]
+        self.Q = np.diag(pos_w + [q_vel, q_vel, q_vel])
         self.R = np.diag([r_effort, r_effort, r_effort])
         self.K, self.P = solve_dare(self.A_d, self.B_d, self.Q, self.R)
 
@@ -141,7 +147,11 @@ class TwoImpulseCWController:
 
         r0 = initial_state[:3]
         v0 = initial_state[3:]
-        v0_req = np.linalg.solve(phi_rv, -(phi_rr @ r0))
+        rhs = -(phi_rr @ r0)
+        if abs(float(np.linalg.det(phi_rv))) < 1e-6:
+            v0_req, *_ = np.linalg.lstsq(phi_rv, rhs, rcond=None)
+        else:
+            v0_req = np.linalg.solve(phi_rv, rhs)
         self.dv1 = v0_req - v0
         v_arr = phi_vr @ r0 + phi_vv @ v0_req
         self.dv2 = -v_arr

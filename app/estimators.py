@@ -99,15 +99,17 @@ class RelativeNavEKF:
             Q[i + 3, i] = q_cov
         self.Q = Q
 
-        ang_rad = math.radians(angle_sigma_deg)
+        ang_rad = math.radians(max(angle_sigma_deg, 1e-4))
+        rng_sig = max(range_sigma_m, 1e-4)
+        vel_sig = max(vel_sigma_ms, 1e-5)
         self.R = np.diag(
             [
-                range_sigma_m**2,
+                rng_sig**2,
                 ang_rad**2,
                 ang_rad**2,
-                vel_sigma_ms**2,
-                vel_sigma_ms**2,
-                vel_sigma_ms**2,
+                vel_sig**2,
+                vel_sig**2,
+                vel_sig**2,
             ]
         )
 
@@ -123,7 +125,11 @@ class RelativeNavEKF:
 
         H = measurement_jacobian(self.x)
         S = H @ self.P @ H.T + self.R
-        K = self.P @ H.T @ np.linalg.inv(S)
+        PHt = self.P @ H.T
+        try:
+            K = np.linalg.solve(S, PHt.T).T
+        except np.linalg.LinAlgError:
+            K = PHt @ np.linalg.pinv(S)
 
         self.x = self.x + K @ innovation
         I_KH = np.eye(6) - K @ H
@@ -149,7 +155,10 @@ class RelativeNavEKF:
         )
         innovation = measurement - self.x
         S = self.P + R_cart
-        K = self.P @ np.linalg.inv(S)
+        try:
+            K = np.linalg.solve(S, self.P.T).T
+        except np.linalg.LinAlgError:
+            K = self.P @ np.linalg.pinv(S)
         self.x = self.x + K @ innovation
         I_K = np.eye(6) - K
         self.P = I_K @ self.P @ I_K.T + K @ R_cart @ K.T

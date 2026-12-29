@@ -621,6 +621,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(getPayload()),
       });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -633,11 +634,19 @@
     }
   });
 
+  let scenarioOrbitMap = {};
+  scenarioSelect.addEventListener("change", () => {
+    const matchedOrbit = scenarioOrbitMap[scenarioSelect.value];
+    if (matchedOrbit) orbitSelect.value = matchedOrbit;
+  });
+
   async function init() {
     try {
       const data = await fetch("/api/presets").then((r) => r.json());
       scenarioSelect.replaceChildren();
+      scenarioOrbitMap = {};
       data.scenarios.forEach((s) => {
+        scenarioOrbitMap[s.key] = s.orbit_key;
         const opt = document.createElement("option");
         opt.value = s.key;
         opt.textContent = s.name;
